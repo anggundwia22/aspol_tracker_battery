@@ -1,39 +1,66 @@
+# Aspol Tracker 2 EPS
+Sistem pelacak berbasis dua ESP32 yang saling berkomunikasi menggunakan ESP-NOW. Node Helm mengirimkan data GPS ke Node Tas, dan Node Tas menampilkan data lengkap via web dashboard yang bisa diakses dari HP.
 
-This directory is intended for project header files.
+## Komunikasi ESP-NOW + WiFi
+Node Tas:
+- Mode: WiFi AP + ESP-NOW Receiver
+- ESP-NOW harus memakai channel yang sama dengan AP
 
-A header file is a file containing C declarations and macro definitions
-to be shared between several project source files. You request the use of a
-header file in your project source file (C, C++, etc) located in `src` folder
-by including it, with the C preprocessing directive `#include'.
+Node Helm:
+- Mode: ESP-NOW Sender
+- Mengirim ke MAC address Node Tas
 
-```src/main.c
+Keunggulan ESP-NOW:
+- Sangat cepat
+- Hemat daya
+- Tidak butuh router
 
-#include "header.h"
+## 1. Node Helm (GPS Node)
+### Fungsi
+Membaca NMEA GPS (lat, lon, speed, fix)
+- Membaca tegangan baterai
+- Mengirim data ke Node Tas menggunakan ESP-NOW (1 Hz)
 
-int main (void)
-{
- ...
-}
-```
+### Data yang dikirim
+Struct berisi:
+- Latitude
+- Longitude
+- Speed
+- UTC timestamp
+- Satelit
+- Tegangan baterai
 
-Including a header file produces the same results as copying the header file
-into each source file that needs it. Such copying would be time-consuming
-and error-prone. With a header file, the related declarations appear
-in only one place. If they need to be changed, they can be changed in one
-place, and programs that include the header file will automatically use the
-new version when next recompiled. The header file eliminates the labor of
-finding and changing all the copies as well as the risk that a failure to
-find one copy will result in inconsistencies within a program.
+## 2. Node Tas
+### Fungsi
+- Menerima data GPS via ESP-NOW
+- Membaca flow meter & RTC
+- Menyimpan data terkini dari Helm
+- Menyediakan WiFi Access Point
+- Menjalankan web server untuk dashboard real-time
+- Mengeluarkan bunyi alarm jika:
+    - Data dari Helm tidak diterima > X detik
+    - Status tertentu aktif
 
-In C, the usual convention is to give header files names that end with `.h'.
-It is most portable to use only letters, digits, dashes, and underscores in
-header file names, and at most one dot.
+## HELMET NODE - Pin Summary:
+### Component           ESP32 Pin               Voltage
+GPS VCC             3.3V                    ⚠️3.3V (BUKAN 5V!)
+GPS GND             GND                     0V
+GPS TX              GPIO 16 (RX2)           3.3V
+GPS RX              GPIO 17 (TX2)           3.3V
+Buzzer (+)          GPIO 27                 3.3V
+Buzzer (-)          GND                     0V
+Battery Monitor     GPIO 351.8              5V (via divider)
+Battery (+)         VIN                     3.7V
+Battery (-)         GND                     0V
 
-Read more about using header files in official GCC documentation:
 
-* Include Syntax
-* Include Operation
-* Once-Only Headers
-* Computed Includes
-
-https://gcc.gnu.org/onlinedocs/cpp/Header-Files.html
+## TAS NODE - Pin Summary:
+### Component           ESP32                   PinVoltage
+Flow VCC            5V                      ⚠️ 5V (BUKAN 3.3V!)
+Flow GND            GND                     0V
+Flow Signal         GPIO 14                 5V
+RTC VCC             5V                      5V (atau 3.3V OK)
+RTC GND             GND                     0V
+RTC SDA             GPIO 21                 3.3V
+RTC SCL             GPIO 22                 3.3V
+Power Bank          VIN (USB)               5V
