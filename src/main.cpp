@@ -4,6 +4,7 @@
 #include <Wire.h>
 #include <RTClib.h>
 #include <esp_now.h>
+#include <Preferences.h>
 #include <cstring>
 
 // Pin Definitions
@@ -33,6 +34,7 @@ float lastLoggedAverageFlow = -1.0;
 // Global Objects
 WebServer server(80);
 RTC_DS3231 rtc;
+Preferences preferences;
 
 // Forward declarations
 void handlePressure();
@@ -44,6 +46,11 @@ void handleDownloadGPSTrack();
 void handleDeleteGPSTrack();
 void initEspNowReceiver();
 void logGPSDataFlow(float flow);
+void handleGetTasMAC();
+void handleGetHelmMAC();
+void handleSetHelmMAC();
+void handleScanESP32();
+void handleHelmetStatus();
 
 // Optimized circular buffer for serial messages
 struct LogMessage
@@ -78,8 +85,9 @@ bool rtcInitialized = false;
 
 constexpr uint8_t WIFI_CHANNEL = 1;
 constexpr uint32_t HELM_DATA_TIMEOUT_MS = 5000;
-constexpr uint16_t HELM_LOW_BATTERY_THRESHOLD_MV = 3500;
-const uint8_t EXPECTED_HELM_MAC[6] = {0x40, 0x22, 0xD8, 0x5F, 0x26, 0x4C};
+
+// Default Helmet MAC - can be changed via web interface
+uint8_t EXPECTED_HELM_MAC[6] = {0x40, 0x22, 0xD8, 0x5F, 0x26, 0x4C};
 
 struct HelmPayload
 {
@@ -88,7 +96,7 @@ struct HelmPayload
     float longitude;
     float speed_kmh;
     uint8_t satellites;
-    uint16_t battery_mv;
+    uint16_t battery_mv; // Not used anymore, kept for compatibility
     uint8_t status_flags;
 };
 
@@ -97,7 +105,6 @@ struct HelmStatus
     HelmPayload data;
     bool hasData = false;
     bool hasFix = false;
-    bool lowBattery = false;
     uint32_t lastReceiveMs = 0;
     uint8_t mac[6] = {0};
 };
@@ -107,13 +114,21 @@ struct HelmSnapshot
     HelmPayload data;
     bool hasData = false;
     bool hasFix = false;
-    bool lowBattery = false;
     uint32_t ageMs = 0;
     uint8_t mac[6] = {0};
 };
 
 portMUX_TYPE helmDataMux = portMUX_INITIALIZER_UNLOCKED;
 HelmStatus helmStatus;
+
+// ESP32 MAC Vendor Prefixes (Espressif)
+const char* ESP32_MAC_PREFIXES[] = {
+    "24:0A:C4", "30:AE:A4", "40:22:D8", "58:BF:25",
+    "7C:9E:BD", "A4:CF:12", "B4:E6:2D", "C4:4F:33",
+    "C8:F0:9E", "D8:A0:1D", "E8:68:E7", "EC:62:60", 
+    "F0:08:D1"
+};
+const int ESP32_MAC_PREFIX_COUNT = 13;
 
 // Function to generate filenames based on device name
 String getFlowLogFilename()
@@ -253,6 +268,53 @@ void saveConfig()
     serialPrintln("Configuration saved to LittleFS");
 }
 
+// Load Helmet MAC from Preferences
+void loadHelmMAC()
+{
+    if (!preferences.begin("aspol-config", true))
+    {
+        // NVS partition not initialized, format it
+        serialPrintln("Preferences NVS not initialized, formatting...");
+        preferences.begin("aspol-config", false); // try read-write mode
+        preferences.end();
+        
+        // Try again
+        if (!preferences.begin("aspol-config", true))
+        {
+            serialPrintln("Using default Helmet MAC (Preferences failed)");
+            return;
+        }
+    }
+    
+    if (preferences.isKey("helm_mac"))
+    {
+        preferences.getBytes("helm_mac", EXPECTED_HELM_MAC, 6);
+        char msg[60];
+        snprintf(msg, sizeof(msg), "Loaded Helmet MAC: %02X:%02X:%02X:%02X:%02X:%02X",
+                 EXPECTED_HELM_MAC[0], EXPECTED_HELM_MAC[1], EXPECTED_HELM_MAC[2],
+                 EXPECTED_HELM_MAC[3], EXPECTED_HELM_MAC[4], EXPECTED_HELM_MAC[5]);
+        serialPrintln(msg);
+    }
+    else
+    {
+        serialPrintln("Using default Helmet MAC");
+    }
+    preferences.end();
+}
+
+// Save Helmet MAC to Preferences
+void saveHelmMAC(const uint8_t *mac)
+{
+    preferences.begin("aspol-config", false);
+    preferences.putBytes("helm_mac", mac, 6);
+    preferences.end();
+    
+    char msg[60];
+    snprintf(msg, sizeof(msg), "Saved Helmet MAC: %02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    serialPrintln(msg);
+}
+
 void setupWiFi()
 {
     WiFi.mode(WIFI_AP_STA);
@@ -278,7 +340,6 @@ HelmSnapshot getHelmSnapshot()
         snapshot.data = helmStatus.data;
         snapshot.hasData = true;
         snapshot.hasFix = helmStatus.hasFix;
-        snapshot.lowBattery = helmStatus.lowBattery;
         snapshot.ageMs = now - helmStatus.lastReceiveMs;
         memcpy(snapshot.mac, helmStatus.mac, sizeof(snapshot.mac));
     }
@@ -315,13 +376,10 @@ void onHelmData(const uint8_t *mac, const uint8_t *incomingData, int len)
     memcpy(&payload, incomingData, sizeof(payload));
 
     bool hasFix = (payload.status_flags & 0x01) != 0;
-    bool lowBatteryFlag = (payload.status_flags & 0x02) != 0;
-    bool lowBatteryThreshold = payload.battery_mv > 0 && payload.battery_mv < HELM_LOW_BATTERY_THRESHOLD_MV;
 
     bool firstMessage = false;
     bool gpsStatusChanged = false;
     bool previousHasFix = false;
-    bool previousLowBattery = false;
 
     portENTER_CRITICAL(&helmDataMux);
     if (!helmStatus.hasData)
@@ -331,14 +389,12 @@ void onHelmData(const uint8_t *mac, const uint8_t *incomingData, int len)
     else
     {
         previousHasFix = helmStatus.hasFix;
-        previousLowBattery = helmStatus.lowBattery;
         gpsStatusChanged = (previousHasFix != hasFix);
     }
     
     helmStatus.data = payload;
     helmStatus.hasData = true;
     helmStatus.hasFix = hasFix;
-    helmStatus.lowBattery = lowBatteryFlag || lowBatteryThreshold;
     helmStatus.lastReceiveMs = millis();
     memcpy(helmStatus.mac, mac, sizeof(helmStatus.mac));
     portEXIT_CRITICAL(&helmDataMux);
@@ -346,11 +402,11 @@ void onHelmData(const uint8_t *mac, const uint8_t *incomingData, int len)
     // Log first message
     if (firstMessage)
     {
-        String msg = "First telemetry packet received from helm node (" + formatMac(mac) + ")";
+        String msg = "Helmet connection established (" + formatMac(mac) + ")";
         serialPrintln(msg.c_str());
     }
     
-    // Log GPS status changes (simple)
+    // Log GPS status changes
     if (gpsStatusChanged)
     {
         if (hasFix)
@@ -361,14 +417,6 @@ void onHelmData(const uint8_t *mac, const uint8_t *incomingData, int len)
         {
             serialPrintln("GPS lock lost");
         }
-    }
-    
-    // Log low battery warning (only once when it first goes low)
-    if ((lowBatteryFlag || lowBatteryThreshold) && !previousLowBattery)
-    {
-        char battMsg[60];
-        snprintf(battMsg, sizeof(battMsg), "WARNING: Helmet battery low (%d mV)", payload.battery_mv);
-        serialPrintln(battMsg);
     }
 }
 
@@ -560,57 +608,312 @@ void handleDateTime()
     server.send(303);
 }
 
+// New API handlers
+void handleGetTasMAC()
+{
+    String mac = WiFi.macAddress();
+    String json = "{\"mac\":\"" + mac + "\"}";
+    server.send(200, "application/json", json);
+}
+
+void handleGetHelmMAC()
+{
+    String mac = formatMac(EXPECTED_HELM_MAC);
+    String json = "{\"mac\":\"" + mac + "\"}";
+    server.send(200, "application/json", json);
+}
+
+void handleSetHelmMAC()
+{
+    if (server.method() != HTTP_POST)
+    {
+        server.send(405, "application/json", "{\"error\":\"Method not allowed\"}");
+        return;
+    }
+
+    String macStr = server.arg("mac");
+    macStr.trim();
+    macStr.toUpperCase();
+
+    // Validate MAC format
+    if (macStr.length() != 17)
+    {
+        server.send(400, "application/json", "{\"error\":\"Invalid MAC format\"}");
+        return;
+    }
+
+    // Parse MAC address
+    uint8_t newMac[6];
+    if (sscanf(macStr.c_str(), "%2hhX:%2hhX:%2hhX:%2hhX:%2hhX:%2hhX",
+               &newMac[0], &newMac[1], &newMac[2], &newMac[3], &newMac[4], &newMac[5]) != 6)
+    {
+        server.send(400, "application/json", "{\"error\":\"Invalid MAC format\"}");
+        return;
+    }
+
+    // Update MAC
+    memcpy(EXPECTED_HELM_MAC, newMac, 6);
+    saveHelmMAC(newMac);
+
+    // Reset helmet status since we're expecting a different MAC now
+    portENTER_CRITICAL(&helmDataMux);
+    helmStatus.hasData = false;
+    helmStatus.hasFix = false;
+    portEXIT_CRITICAL(&helmDataMux);
+
+    String json = "{\"success\":true,\"message\":\"Helmet MAC updated to " + macStr + "\"}";
+    server.send(200, "application/json", json);
+}
+
+void handleScanESP32()
+{
+    serialPrintln("Starting WiFi scan for ESP32 devices...");
+    
+    int n = WiFi.scanNetworks(false, true, false, 500); // show hidden, longer timeout
+    
+    // DEBUG: Log ALL devices to serial monitor
+    serialPrintln("=== SCAN RESULTS (ALL DEVICES) ===");
+    char logBuf[100];
+    snprintf(logBuf, sizeof(logBuf), "Total devices found: %d", n);
+    serialPrintln(logBuf);
+    
+    for (int i = 0; i < n; i++)
+    {
+        String ssid = WiFi.SSID(i);
+        String bssid = WiFi.BSSIDstr(i);
+        int32_t rssi = WiFi.RSSI(i);
+        
+        snprintf(logBuf, sizeof(logBuf), "%d. '%s' | %s | %d dBm", 
+                 i+1, ssid.c_str(), bssid.c_str(), rssi);
+        serialPrintln(logBuf);
+    }
+    serialPrintln("=== END SCAN ===");
+    
+    // Filter ESP32 only for JSON response
+    String json = "{\"devices\":[";
+    bool first = true;
+    int esp32Count = 0;
+
+    for (int i = 0; i < n; i++)
+    {
+        String bssid = WiFi.BSSIDstr(i);
+        bssid.toUpperCase();
+        
+        // Check if MAC starts with any ESP32 prefix
+        bool isESP32 = false;
+        for (int j = 0; j < ESP32_MAC_PREFIX_COUNT; j++)
+        {
+            if (bssid.startsWith(ESP32_MAC_PREFIXES[j]))
+            {
+                isESP32 = true;
+                break;
+            }
+        }
+
+        if (isESP32)
+        {
+            if (!first)
+                json += ",";
+            
+            json += "{\"ssid\":\"" + WiFi.SSID(i) + "\",";
+            json += "\"mac\":\"" + bssid + "\",";
+            json += "\"rssi\":" + String(WiFi.RSSI(i)) + "}";
+            first = false;
+            esp32Count++;
+        }
+    }
+
+    json += "]}";
+    
+    snprintf(logBuf, sizeof(logBuf), "WiFi scan complete: found %d ESP32 device(s)", esp32Count);
+    serialPrintln(logBuf);
+    
+    WiFi.scanDelete();
+    server.send(200, "application/json", json);
+}
+
+void handleHelmetStatus()
+{
+    HelmSnapshot snapshot = getHelmSnapshot();
+    bool connected = isHelmDataFresh(snapshot);
+    
+    String json = "{";
+    json += "\"connected\":" + String(connected ? "true" : "false") + ",";
+    json += "\"gpsLocked\":" + String(snapshot.hasFix ? "true" : "false") + ",";
+    json += "\"satellites\":" + String(snapshot.data.satellites) + ",";
+    json += "\"latitude\":" + String(snapshot.data.latitude, 6) + ",";
+    json += "\"longitude\":" + String(snapshot.data.longitude, 6) + ",";
+    json += "\"lastUpdate\":" + String(snapshot.ageMs / 1000.0, 1);
+    json += "}";
+    
+    server.send(200, "application/json", json);
+}
+
 void handleRoot()
 {
     String html;
-    html.reserve(4096);
+    html.reserve(8192);
 
     html = "<!DOCTYPE html><html><head>";
     html += "<meta charset='utf-8'>";
+    html += "<meta name='viewport' content='width=device-width, initial-scale=1.0'>";
     html += "<title>Aspol Tracker</title>";
 
     html += "<style>";
-    html += "body { font-family: Arial, sans-serif; max-width: 800px; margin: auto; padding: 20px; background-color: #f5f5f5; }";
+    html += "body { font-family: Arial, sans-serif; max-width: 900px; margin: auto; padding: 20px; background-color: #f5f5f5; }";
     html += "h1, h2 { color: #333; border-bottom: 2px solid #ddd; padding-bottom: 10px; }";
     html += "table { width: 100%; border-collapse: collapse; margin-bottom: 20px; background-color: white; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }";
     html += "th, td { border: 1px solid #ddd; padding: 12px; text-align: left; }";
     html += "th { background-color: #f8f9fa; font-weight: bold; }";
     html += "input, select { width: 100%; padding: 8px; margin: 5px 0; border: 1px solid #ddd; border-radius: 4px; box-sizing: border-box; }";
-    html += "input[type='submit'] { background-color: #007bff; color: white; border: none; padding: 10px; cursor: pointer; font-weight: bold; }";
-    html += "input[type='submit']:hover { background-color: #0056b3; }";
+    html += "input[type='submit'], button { background-color: #007bff; color: white; border: none; padding: 10px 15px; cursor: pointer; font-weight: bold; border-radius: 4px; margin: 2px; }";
+    html += "input[type='submit']:hover, button:hover { background-color: #0056b3; }";
+    html += "button.secondary { background-color: #6c757d; }";
+    html += "button.secondary:hover { background-color: #545b62; }";
+    html += "button.success { background-color: #28a745; }";
+    html += "button.success:hover { background-color: #218838; }";
     html += "#serialMonitor { background: #f8f8f8; padding: 15px; font-family: monospace; height: 200px; overflow-y: auto; margin: 10px 0; white-space: pre; border: 1px solid #ddd; border-radius: 4px; }";
     html += "#sensorData { background: #f0f8ff; padding: 20px; margin: 20px 0; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }";
     html += ".status-card { background: white; padding: 15px; margin: 10px 0; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }";
+    html += ".status-connected { color: #28a745; font-weight: bold; }";
+    html += ".status-disconnected { color: #dc3545; font-weight: bold; }";
+    html += ".mac-display { font-family: monospace; font-size: 16px; padding: 8px; background: #f8f9fa; border-radius: 4px; }";
+    html += ".scan-results { max-height: 300px; overflow-y: auto; border: 1px solid #ddd; border-radius: 4px; margin: 10px 0; }";
+    html += ".scan-item { padding: 10px; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center; }";
+    html += ".scan-item:hover { background-color: #f8f9fa; }";
+    html += ".scan-item.selected { background-color: #e7f3ff; }";
+    html += ".signal-strength { font-size: 12px; color: #666; }";
+    html += ".modal { display: none; position: fixed; z-index: 1000; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(0,0,0,0.4); }";
+    html += ".modal-content { background-color: white; margin: 10% auto; padding: 20px; border-radius: 8px; width: 80%; max-width: 500px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }";
+    html += ".close { color: #aaa; float: right; font-size: 28px; font-weight: bold; cursor: pointer; }";
+    html += ".close:hover { color: #000; }";
     html += "</style>";
 
     html += "<script>";
+    html += "let scanResults = [];";
     html += "function updateData() {";
-    html += "    fetch('/pressure').then(response => response.json()).then(data => {";
-    html += "        document.getElementById('currentValue').textContent = data.current.toFixed(2);";
-    html += "        document.getElementById('avgValue').textContent = data.average.toFixed(2);";
-    html += "        document.getElementById('threshold').textContent = data.threshold.toFixed(2);";
-    html += "        const valueElement = document.getElementById('currentValue').parentElement;";
-    html += "        valueElement.style.backgroundColor = data.current > data.threshold ? '#ffebee' : '';";
-    html += "    });";
-    html += "    fetch('/serial').then(response => response.text()).then(data => {";
-    html += "        const monitor = document.getElementById('serialMonitor');";
-    html += "        monitor.textContent = data;";
-    html += "        monitor.scrollTop = monitor.scrollHeight;";
-    html += "    });";
-    html += "    fetch('/timeTemp').then(response => response.json()).then(data => {";
-    html += "        document.getElementById('time').textContent = data.time;";
+    html += "  fetch('/pressure').then(r => r.json()).then(data => {";
+    html += "    document.getElementById('currentValue').textContent = data.current.toFixed(2);";
+    html += "    document.getElementById('avgValue').textContent = data.average.toFixed(2);";
+    html += "    document.getElementById('threshold').textContent = data.threshold.toFixed(2);";
+    html += "    const ve = document.getElementById('currentValue').parentElement;";
+    html += "    ve.style.backgroundColor = data.current > data.threshold ? '#ffebee' : '';";
+    html += "  });";
+    html += "  fetch('/serial').then(r => r.text()).then(data => {";
+    html += "    const m = document.getElementById('serialMonitor');";
+    html += "    m.textContent = data;";
+    html += "    m.scrollTop = m.scrollHeight;";
+    html += "  });";
+    html += "  fetch('/timeTemp').then(r => r.json()).then(data => {";
+    html += "    document.getElementById('time').textContent = data.time;";
+    html += "  });";
+    html += "  fetch('/helmet_status').then(r => r.json()).then(data => {";
+    html += "    const helmStatus = document.getElementById('helmStatus');";
+    html += "    const gpsStatus = document.getElementById('gpsStatus');";
+    html += "    if(data.connected) {";
+    html += "      helmStatus.innerHTML = '<span class=\"status-connected\">🟢 Connected</span>';";
+    html += "    } else {";
+    html += "      helmStatus.innerHTML = '<span class=\"status-disconnected\">🔴 Disconnected</span>';";
+    html += "    }";
+    html += "    if(data.connected && data.gpsLocked) {";
+    html += "      gpsStatus.innerHTML = '<span class=\"status-connected\">🟢 Locked</span> LAT: ' + data.latitude.toFixed(6) + ' | LNG: ' + data.longitude.toFixed(6) + ' | SAT: ' + data.satellites;";
+    html += "    } else if(data.connected) {";
+    html += "      gpsStatus.innerHTML = '<span class=\"status-disconnected\">🔴 Not Locked</span> (Satellites: ' + data.satellites + ')';";
+    html += "    } else {";
+    html += "      gpsStatus.innerHTML = '<span style=\"color:#ffc107\">❓ Unknown</span> (No data)';";
+    html += "    }";
+    html += "  });";
+    html += "}";
+    html += "function loadMACs() {";
+    html += "  fetch('/get_tas_mac').then(r => r.json()).then(data => {";
+    html += "    document.getElementById('tasMac').textContent = data.mac;";
+    html += "  });";
+    html += "  fetch('/get_helm_mac').then(r => r.json()).then(data => {";
+    html += "    document.getElementById('helmMac').textContent = data.mac;";
+    html += "  });";
+    html += "}";
+    html += "function showEditMACModal() {";
+    html += "  document.getElementById('editMacInput').value = document.getElementById('helmMac').textContent;";
+    html += "  document.getElementById('editMacModal').style.display = 'block';";
+    html += "}";
+    html += "function closeEditMACModal() {";
+    html += "  document.getElementById('editMacModal').style.display = 'none';";
+    html += "}";
+    html += "function saveMAC() {";
+    html += "  const mac = document.getElementById('editMacInput').value.trim();";
+    html += "  if(!/^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}$/.test(mac)) {";
+    html += "    alert('Invalid MAC format! Use XX:XX:XX:XX:XX:XX');";
+    html += "    return;";
+    html += "  }";
+    html += "  fetch('/set_helm_mac', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:'mac='+encodeURIComponent(mac)})";
+    html += "    .then(r => r.json()).then(data => {";
+    html += "      if(data.success) {";
+    html += "        alert('Helmet MAC updated successfully!');";
+    html += "        closeEditMACModal();";
+    html += "        loadMACs();";
+    html += "      } else {";
+    html += "        alert('Error: ' + (data.error || 'Unknown error'));";
+    html += "      }";
     html += "    });";
     html += "}";
+    html += "function scanESP32() {";
+    html += "  document.getElementById('scanBtn').disabled = true;";
+    html += "  document.getElementById('scanBtn').textContent = '🔄 Scanning...';";
+    html += "  document.getElementById('scanResults').innerHTML = '<div style=\"padding:20px;text-align:center;\">Scanning for ESP32 devices...</div>';";
+    html += "  fetch('/scan_esp32').then(r => r.json()).then(data => {";
+    html += "    scanResults = data.devices;";
+    html += "    displayScanResults();";
+    html += "    document.getElementById('scanBtn').disabled = false;";
+    html += "    document.getElementById('scanBtn').textContent = '🔍 Scan ESP32 Devices';";
+    html += "  });";
+    html += "}";
+    html += "function displayScanResults() {";
+    html += "  const container = document.getElementById('scanResults');";
+    html += "  if(scanResults.length === 0) {";
+    html += "    container.innerHTML = '<div style=\"padding:20px;text-align:center;color:#999;\">No ESP32 devices found</div>';";
+    html += "    return;";
+    html += "  }";
+    html += "  const currentMac = document.getElementById('helmMac').textContent;";
+    html += "  let html = '';";
+    html += "  scanResults.forEach((dev, idx) => {";
+    html += "    const isSelected = dev.mac === currentMac;";
+    html += "    const signal = dev.rssi >= -50 ? 'Excellent' : dev.rssi >= -70 ? 'Good' : dev.rssi >= -85 ? 'Fair' : 'Weak';";
+    html += "    html += '<div class=\"scan-item' + (isSelected ? ' selected' : '') + '\">';";
+    html += "    html += '<div>';";
+    html += "    html += '<strong>' + (dev.ssid || 'Hidden SSID') + '</strong><br>';";
+    html += "    html += '<span style=\"font-family:monospace;\">' + dev.mac + '</span><br>';";
+    html += "    html += '<span class=\"signal-strength\">' + dev.rssi + ' dBm (' + signal + ')</span>';";
+    html += "    html += '</div>';";
+    html += "    html += '<button class=\"success\" onclick=\"selectMAC(\\'' + dev.mac + '\\')\">Select' + (isSelected ? ' ✓' : '') + '</button>';";
+    html += "    html += '</div>';";
+    html += "  });";
+    html += "  container.innerHTML = html;";
+    html += "}";
+    html += "function selectMAC(mac) {";
+    html += "  if(confirm('Change Helmet MAC to ' + mac + '?')) {";
+    html += "    fetch('/set_helm_mac', {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:'mac='+encodeURIComponent(mac)})";
+    html += "      .then(r => r.json()).then(data => {";
+    html += "        if(data.success) {";
+    html += "          alert('Helmet MAC updated successfully!');";
+    html += "          loadMACs();";
+    html += "          displayScanResults();";
+    html += "        } else {";
+    html += "          alert('Error: ' + (data.error || 'Unknown error'));";
+    html += "        }";
+    html += "      });";
+    html += "  }";
+    html += "}";
     html += "setInterval(updateData, 1000);";
-    html += "document.addEventListener('DOMContentLoaded', function() { updateData(); });";
+    html += "document.addEventListener('DOMContentLoaded', function() { updateData(); loadMACs(); });";
     html += "</script>";
     html += "</head>";
 
     html += "<body>";
-    html += "<h1>Aspol Tracker Status (Device: " + String(currentConfig.deviceName) + ")</h1>";
+    html += "<h1>🏷️ Aspol Tracker Status (Device: " + String(currentConfig.deviceName) + ")</h1>";
 
+    // Sensor Monitoring
     html += "<div id='sensorData'>";
-    html += "<h2>Sensor Monitoring</h2>";
+    html += "<h2>📈 Sensor Monitoring</h2>";
     html += "<table>";
     html += "<tr><th>Current Flow Rate</th><td><span id='currentValue'>0.00</span> L/min</td></tr>";
     html += "<tr><th>Average Flow Rate</th><td><span id='avgValue'>0.00</span> L/min</td></tr>";
@@ -618,9 +921,10 @@ void handleRoot()
     html += "</table>";
     html += "</div>";
 
+    // Device Status
     html += "<div class='status-card'>";
-    html += "<h2>Device Status</h2><table>";
-
+    html += "<h2>🔧 Device Status</h2><table>";
+    
     if (rtcInitialized)
     {
         html += "<tr><th>Current Time</th><td><span id='time'>Loading...</span></td></tr>";
@@ -630,51 +934,64 @@ void handleRoot()
         html += "<tr><th>Time</th><td>RTC Not Initialized</td></tr>";
     }
 
-    html += "<tr><th>GPS Status (from Helmet)</th><td>";
-    HelmSnapshot snapshot = getHelmSnapshot();
-    if (isHelmDataFresh(snapshot) && snapshot.hasFix)
-    {
-        html += "LAT: " + String(snapshot.data.latitude, 6) + " | LNG: " + String(snapshot.data.longitude, 6) + " | SAT: " + String(snapshot.data.satellites);
-    }
-    else if (snapshot.hasData && !snapshot.hasFix)
-    {
-        html += "Helmet connected, waiting for GPS fix...";
-    }
-    else
-    {
-        html += "No Helmet data received";
-    }
-    html += "</td></tr></table></div>";
+    html += "<tr><th>🪖 Helmet</th><td><span id='helmStatus'>Loading...</span></td></tr>";
+    html += "<tr><th>📡 GPS</th><td><span id='gpsStatus'>Loading...</span></td></tr>";
+    html += "</table></div>";
 
+    // MAC Address Management (replaces GPS Log Management)
     html += "<div class='status-card'>";
-    html += "<h2>GPS Log Management</h2>";
-    html += "<p>Main Log: ";
-    html += "<a href='/download_gps_log'><button>Download</button></a> ";
-    html += "<a href='/delete_gps_log' onclick='return confirm(\"Delete main GPS log?\")'><button>Delete</button></a>";
-    html += "</p><p>Track Log: ";
-    html += "<a href='/download_gps_track'><button>Download</button></a> ";
-    html += "<a href='/delete_gps_track' onclick='return confirm(\"Delete GPS track log?\")'><button>Delete</button></a>";
-    html += "</p></div>";
+    html += "<h2>🔗 MAC Address Management</h2>";
+    
+    html += "<h3>📱 TAS Node MAC (This Device)</h3>";
+    html += "<div class='mac-display' id='tasMac'>Loading...</div>";
+    
+    html += "<h3 style='margin-top:20px;'>🪖 Helmet Node MAC</h3>";
+    html += "<div class='mac-display' id='helmMac'>Loading...</div>";
+    html += "<div style='margin-top:10px;'>";
+    html += "<button onclick='showEditMACModal()'>✏️ Edit Manual</button> ";
+    html += "<button id='scanBtn' class='secondary' onclick='scanESP32()'>🔍 Scan ESP32 Devices</button>";
+    html += "</div>";
+    
+    html += "<div id='scanResults' class='scan-results' style='margin-top:15px;'></div>";
+    html += "</div>";
 
+    // Edit MAC Modal
+    html += "<div id='editMacModal' class='modal'>";
+    html += "<div class='modal-content'>";
+    html += "<span class='close' onclick='closeEditMACModal()'>&times;</span>";
+    html += "<h2>Edit Helmet MAC Address</h2>";
+    html += "<p>Enter MAC Address (format: XX:XX:XX:XX:XX:XX):</p>";
+    html += "<input type='text' id='editMacInput' placeholder='40:22:D8:5F:26:4C' style='text-transform:uppercase;'>";
+    html += "<div style='margin-top:15px;'>";
+    html += "<button onclick='saveMAC()'>Save & Apply</button> ";
+    html += "<button class='secondary' onclick='closeEditMACModal()'>Cancel</button>";
+    html += "</div>";
+    html += "</div>";
+    html += "</div>";
+
+    // Serial Monitor
     html += "<div class='status-card'>";
-    html += "<h2>Serial Monitor</h2>";
+    html += "<h2>📺 Serial Monitor</h2>";
     html += "<div id='serialMonitor'></div>";
     html += "</div>";
 
+    // File List
     html += "<div class='status-card'>";
     html += getFileList();
     html += "</div>";
 
+    // RTC Configuration
     html += "<div class='status-card'>";
-    html += "<h2>RTC Configuration</h2>";
+    html += "<h2>🕐 RTC Configuration</h2>";
     html += "<form method='POST' action='/datetime'>";
     html += "<table><tr><th>Set Date & Time</th><td>";
     html += "<input type='datetime-local' name='datetime' required></td></tr>";
     html += "<tr><td colspan='2'><input type='submit' value='Update DateTime'></td></tr></table>";
     html += "</form></div>";
 
+    // Device Configuration
     html += "<div class='status-card'>";
-    html += "<h2>Device Configuration</h2>";
+    html += "<h2>⚙️ Device Configuration</h2>";
     html += "<form method='POST' action='/config'><table>";
     html += "<tr><th>Sensor Type</th><td>YF-401 Flow Meter";
     html += "<input type='hidden' name='sensorType' value='YF401'>";
@@ -712,33 +1029,18 @@ float calculateAverageFlow()
 
 void checkFlowAndLog()
 {
-    // ========================================
-    // PERUBAHAN UTAMA: CEK GPS LOCK DULU!
-    // ========================================
-    
-    // 1. Ambil snapshot GPS terbaru
+    // Check GPS lock first
     HelmSnapshot snapshot = getHelmSnapshot();
-    
-    // 2. Cek apakah GPS valid (fresh & locked)
     bool gpsValid = isHelmDataFresh(snapshot) && snapshot.hasFix;
     
-    // 3. Jika GPS TIDAK VALID, skip pembacaan flow sensor
     if (!gpsValid)
     {
-        // Reset flow rate ke 0 (sensor tidak aktif)
         flowRate = 0.0;
-        
-        // Buang pulse yang terakumulasi
         noInterrupts();
         pulseCount = 0;
         interrupts();
-        
-        return;  // ❌ SKIP PEMBACAAN FLOW
+        return;
     }
-    
-    // ========================================
-    // GPS VALID → BACA FLOW SENSOR (SEPERTI BIASA)
-    // ========================================
     
     static unsigned long lastCheckTime = 0;
     unsigned long currentTime = millis();
@@ -786,7 +1088,6 @@ void logGPSDataFlow(float flow)
     if (!littleFSInitialized || !rtcInitialized)
         return;
 
-    // Use GPS from helmet node via ESP-NOW
     HelmSnapshot snapshot = getHelmSnapshot();
     if (!isHelmDataFresh(snapshot) || !snapshot.hasFix)
         return;
@@ -946,6 +1247,7 @@ void setup()
 
     initRTC();
     initLittleFS();
+    loadHelmMAC(); // Load saved Helmet MAC from Preferences
 
     pinMode(FLOW_SENSOR_PIN, INPUT_PULLUP);
     attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN), pulseISR, FALLING);
@@ -965,6 +1267,14 @@ void setup()
     server.on("/delete_gps_log", handleDeleteGPSLog);
     server.on("/download_gps_track", handleDownloadGPSTrack);
     server.on("/delete_gps_track", handleDeleteGPSTrack);
+    
+    // New API endpoints
+    server.on("/get_tas_mac", handleGetTasMAC);
+    server.on("/get_helm_mac", handleGetHelmMAC);
+    server.on("/set_helm_mac", handleSetHelmMAC);
+    server.on("/scan_esp32", handleScanESP32);
+    server.on("/helmet_status", handleHelmetStatus);
+    
     server.begin();
     serialPrintln("Web server started");
 }
@@ -978,23 +1288,8 @@ void loop()
         lastTrackLog = millis();
     }
 
-    static unsigned long lastStatusUpdate = 0;
-    const unsigned long STATUS_UPDATE_INTERVAL = 10000;
-
     server.handleClient();
     checkFlowAndLog();
-
-    unsigned long currentMillis = millis();
-    if (currentMillis - lastStatusUpdate >= STATUS_UPDATE_INTERVAL)
-    {
-        lastStatusUpdate = currentMillis;
-
-        HelmSnapshot snapshot = getHelmSnapshot();
-        if (isHelmDataFresh(snapshot) && snapshot.hasFix)
-        {
-            // Optionally log helmet GPS status
-        }
-    }
 
     delay(100);
 }
