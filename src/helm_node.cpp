@@ -100,26 +100,8 @@ void initGPS()
 
 void initEspNow()
 {
-    // ========================================
-    // MODIFIED: AP + STA mode for WiFi scanning
-    // ========================================
-    WiFi.mode(WIFI_AP_STA);
-    
-    // Create unique SSID from MAC address for easy scanning
-    uint8_t mac[6];
-    WiFi.macAddress(mac);
-    char ssid[20];
-    snprintf(ssid, sizeof(ssid), "HELM-%02X%02X", mac[4], mac[5]);
-    
-    // Start AP mode (no password for easy detection)
-    WiFi.softAP(ssid, "", kEspNowChannel);
-    
-    char apMsg[50];
-    snprintf(apMsg, sizeof(apMsg), "AP started: %s", ssid);
-    logMessage(apMsg);
-    
+    WiFi.mode(WIFI_STA);
     WiFi.disconnect();
-    // ========================================
 
     if (esp_now_init() != ESP_OK)
     {
